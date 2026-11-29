@@ -1,5 +1,5 @@
-# golang:1.26.10-alpine, pinned to its multi-arch index digest; dependabot bumps both.
-FROM docker.io/library/golang:1.26.10-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS build
+# golang:1.26.11-alpine, pinned to its multi-arch index digest; dependabot bumps both.
+FROM docker.io/library/golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
 ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
