@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.1 — 2026-11-29
+
+No behaviour change: v0.9.0 rebuilt on a patched toolchain. The store and
+the model table are untouched.
+
+### Security
+
+- `go.mod` and the build image require Go 1.26.11, which fixes
+  GO-2026-6859 in `net/http`: an HTTP/1 server crash through a
+  `MaxBytesReader` header race. The public listener wraps every request
+  body in `MaxBytesReader` (govulncheck flags 1.26.10).
+
 ## v0.9.0 — 2026-10-25
 
 A request without `web_search_options` is translated, reserved, answered
