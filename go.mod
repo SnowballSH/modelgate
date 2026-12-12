@@ -1,6 +1,6 @@
 module github.com/SnowballSH/modelgate
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/openai/openai-go/v3 v3.52.0
