@@ -1,6 +1,322 @@
 # Changelog
 
-## v0.6.0 — unreleased
+## v0.9.1 — 2026-11-29
+
+No behaviour change: v0.9.0 rebuilt on a patched toolchain. The store and
+the model table are untouched.
+
+### Security
+
+- `go.mod` and the build image require Go 1.26.11, which fixes
+  GO-2026-6859 in `net/http`: an HTTP/1 server crash through a
+  `MaxBytesReader` header race. The public listener wraps every request
+  body in `MaxBytesReader` (govulncheck flags 1.26.10).
+
+## v0.9.0 — 2026-10-25
+
+A request without `web_search_options` is translated, reserved, answered
+and booked exactly as v0.8.0 did, on every upstream (pinned by golden
+tests over recorded traffic for both providers, streamed and not), except
+that Responses cache writes are now booked at the cache-write price (see
+Fixed). A v0.8.0 model table loads unchanged. The store migrates on
+first start.
+
+### Added
+
+- Provider-native web search, opt-in at three levels, all off by default:
+  `WEB_SEARCH_ENABLED` for the gateway, a per-key `web_search` flag, and
+  a per-row `web_search` block in the model table (`tool`,
+  `usd_per_search`, `max_uses` 1–10, `input_tokens_per_search`). A
+  request opts in with the Chat Completions field `web_search_options`.
+  With the gateway or the key switched off the field is dropped unread
+  and named in `X-Modelgate-Dropped-Params`; with both on it is
+  validated strictly, and a malformed field, a row without a block, or
+  search together with `tools` is refused with a 400 (outcomes
+  `web_search_invalid`, `web_search_unsupported`,
+  `web_search_with_tools`). The client's object is never forwarded.
+- Anthropic rows send the basic server tool `web_search_20250305` with
+  the row's `max_uses` and the request's `user_location`; Responses rows
+  send the `web_search` tool with `search_context_size` and
+  `user_location`, and `max_tool_calls`. Search blocks and calls never
+  reach the client; cited sources become `url_citation` annotations
+  (`delta.annotations` in a stream, `message.annotations` otherwise),
+  one per distinct `http(s)` source in first-use order, with `[n]`
+  markers after the cited text.
+- Searches are reserved (`max_uses` fees, and the input the provider's
+  loop can bill, not held at `max_input_tokens`: on Anthropic, whose
+  loop samples up to 10 times, `10·P + 9·(A·U + O)`; on the Responses
+  API, stopped after U calls, `(U+1)·P + U·A·U`; both allow all U
+  searches in parallel in the first sampling) and
+  booked (the
+  provider's reported usage plus `usd_per_search` per search: Anthropic's
+  `server_tool_use.web_search_requests`, every Responses
+  `web_search_call` item). A cut stream books the searches it showed.
+- Admin API: `web_search` on key creation and in every key object, and
+  `POST /api/keys/{id}/web-search` with `{"web_search": true|false}`.
+  The admin UI shows and toggles it.
+- Metric `modelgate_web_searches_total{model}`; the request log line
+  gains `web_search`.
+
+### Changed
+
+- Anthropic `stop_reason: "pause_turn"` is answered with
+  `finish_reason: "length"` (was `stop`): the server-side loop stopped
+  before the answer was done, and modelgate does not continue it. Only
+  server tools produce it.
+- A passthrough (`chat_completions`) upstream's `url_citation`
+  annotations on a message or delta now reach the client when their URL
+  is `http` or `https`, reduced to `url` and `title`; any other
+  annotation is dropped, as v0.8.0 dropped them all.
+
+### Fixed
+
+- Responses cache writes (`input_tokens_details.cache_write_tokens`, a
+  part of `input_tokens`) were booked as plain input; they are now
+  booked at the row's `cache_write_usd_per_mtok`. Set that to OpenAI's
+  cache-write rate (1.25× input for the default lifetime); a row that
+  sets it to the input price books as before. A table whose OpenAI rows
+  already carry 1.25× input there, as the SnowSys table v7 does, now
+  books OpenAI cache writes 25% higher than v0.8.0 did.
+
+### Security
+
+- `go.mod` requires Go 1.26.10, which fixes GO-2026-6809 in
+  `crypto/x509`, reachable from the provider clients' TLS handshakes
+  (govulncheck flags 1.26.9).
+
+### Upgrading
+
+- The store migrates to schema version 4 at startup, adding a
+  `web_search` column to keys (off) and a `web_search_requests` column
+  to usage (zero); no row is rewritten.
+- v0.8.0 refuses a version 4 database at startup, so rolling back the
+  image digest alone leaves the gateway failing closed and down.
+  Snapshot `DATA_DIR` immediately before deploying v0.9.0. To roll back:
+  stop the gateway, restore `DATA_DIR` from that snapshot, then start
+  the older image. Spend booked since the snapshot is lost from the
+  store, and so are key web search flags set since.
+- OpenAI cache writes are booked at the row's `cache_write_usd_per_mtok`
+  from this release on. With table v7's 1.25×-input values that is 25%
+  more per written token than v0.8.0 booked; quotas and ceilings feel it
+  from the first cache-writing Responses request.
+- Nothing searches until `WEB_SEARCH_ENABLED=true`, a key's flag is on
+  and a row carries a block. v0.8.0 ignores `web_search` blocks, so
+  deploy v0.9.0 first and the table with blocks second; a table with
+  blocks served by v0.8.0 just does not search.
+- Check each Anthropic model's `capabilities.server_tools.web_search.supported`
+  in the Models API before giving its row a block, and that web search
+  is enabled for the organization in the Claude Console.
+
+## v0.8.0 — 2026-10-14
+
+A deployment that sets neither ceiling variable reserves and books every
+request as v0.7.1 did, and admits and refuses it the same way except
+that the rate limit and the new bound on bodies in flight now apply
+before the body is read (see Changed). The store migrates on first
+start.
+
+### Added
+
+- Optional per-provider monthly ceilings, `BUDGET_MONTHLY_USD_ANTHROPIC`
+  and `BUDGET_MONTHLY_USD_OPENAI`, alongside the global
+  `BUDGET_MONTHLY_USD`. A request's worst-case reservation counts against
+  its key quota, the global budget and its provider's ceiling at once,
+  under the rule the budget already used: admitted while spend plus
+  reservations stay below each cap, so a burst overshoots a ceiling by at
+  most one request's bound. A spent ceiling answers 429
+  `insufficient_quota` with `x-should-retry: false`, as the budget does,
+  with the message `monthly <provider> spend ceiling exhausted`, and
+  counts as outcome `provider_budget_exhausted`; a ceiling held only by
+  requests in flight answers the retryable `cap_reserved`, whose message
+  now names the provider ceiling alongside the quota and budget. Refusal order:
+  key quota, global budget, provider ceiling.
+- Every booking records the provider of the row that served it, so
+  per-provider month-to-date spend survives restarts and model-table
+  changes.
+- Metrics `modelgate_provider_budget_usd{provider}` (providers with a
+  ceiling) and `modelgate_provider_month_spend_usd{provider}` (providers
+  with a ceiling or with spend this month). `modelgate_budget_usd` and
+  `modelgate_month_spend_usd` are unchanged.
+- `GET /api/usage` gains `providers: [{provider, spend_usd, budget_usd}]`,
+  and the admin UI shows per-provider spend, with a bar against each
+  ceiling.
+- `MAX_CONCURRENT_BODIES`, optional, default `MAX_CONCURRENT_REQUESTS`:
+  at most that many requests gateway-wide read, parse and translate a
+  body at once, each from before the read until it takes a concurrency
+  slot or is refused. A request that finds every body slot taken is
+  answered `429 rate_limited` with `Retry-After: 1` without its body
+  being read, so request-body memory is bounded by about
+  `(MAX_CONCURRENT_BODIES + MAX_CONCURRENT_REQUESTS)` requests at
+  `MAX_BODY_BYTES`, however many connections a key opens.
+- `MAX_BODIES_PER_KEY`, optional, default a quarter of
+  `MAX_CONCURRENT_BODIES` rounded up (2 for 8): the body slots one key
+  may hold at once, so a key dripping slow bodies cannot starve the
+  others. A request over it is refused the same way, unread, with the
+  message `this key's concurrent request limit is reached; retry
+  shortly`. A value above `MAX_CONCURRENT_BODIES` refuses startup. A
+  request refused by either body bound has already spent a rate token. A slot is held at most for the existing 30-second body read
+  deadline, which trickled bytes do not extend.
+- Metrics `modelgate_request_bodies_in_flight` and
+  `modelgate_request_body_refusals_total{limit="gateway"|"key"}`.
+
+### Changed
+
+- The per-key rate limit is spent before the body is read, and a
+  request it refuses is answered without reading the body. v0.7.1 read
+  and parsed every authenticated body before the rate limit or the
+  concurrency limit applied, so one key could make the gateway hold any
+  number of bodies at once. Client-visible: a rate-limited key now gets
+  429 even for a body that is oversized (v0.7.1: 413), malformed (400)
+  or slow (408), and such a request now spends a rate token.
+
+### Upgrading
+
+- The store migrates to schema version 3 at startup: the usage table is
+  rebuilt keyed by provider in one transaction, and existing rows are
+  attributed by the model table v0.8.0 starts with. A row for a model
+  that table no longer lists stays unattributed: it counts against the
+  global budget and no provider's ceiling.
+- v0.7.1 and older refuse a version 3 database at startup, so rolling
+  back the image digest alone (a deploy tool's digest rollback, say)
+  leaves the gateway failing closed and down. Snapshot `DATA_DIR`
+  immediately before deploying v0.8.0. To roll back: stop the gateway,
+  restore `DATA_DIR` from that snapshot, then start the older image.
+  Spend booked since the snapshot is lost from the store.
+- Both ceiling variables are optional; set neither and nothing changes.
+- `MAX_CONCURRENT_BODIES` defaults to `MAX_CONCURRENT_REQUESTS`. Under a
+  container memory limit, check that `(MAX_CONCURRENT_BODIES +
+  MAX_CONCURRENT_REQUESTS) × 2 × MAX_BODY_BYTES` plus the process's own
+  footprint fits it.
+- Keep each provider's own console spend limit at or above its ceiling
+  here, so the gateway's refusal, not a provider's, is what stops spend,
+  and a provider limit below the ceiling does not turn into upstream
+  errors.
+
+## v0.7.1 — 2026-10-14
+
+A v0.7.0 model table loads unchanged, and a row without the new field
+reserves, estimates and books exactly as before.
+
+### Added
+
+- Model-table field `max_input_tokens`, optional: the largest prompt the
+  provider accepts for the model. Admission holds the prompt side of a
+  request's worst-case reservation — text bytes, image allowances and
+  overhead together — at that figure, still priced at the row's dearest
+  input-side rate, so a large text request no longer reserves one token
+  per byte past the context window. A stream cut before the provider
+  reported its prompt size is estimated at most at the same figure.
+  Booking is unchanged: reported usage is booked in full, whatever the
+  field says.
+- The table is refused when `max_input_tokens` is not a positive
+  integer, or when a `price_tiers` threshold is at or above it, since no
+  prompt could reach that tier.
+
+### Upgrading
+
+- No configuration or schema change; the field is optional.
+- v0.7.0 ignores `max_input_tokens` silently and keeps reserving one
+  token per byte, so deploy v0.7.1 first and the table that uses the
+  field second.
+- Declare the model's context window, not a smaller stated maximum
+  input such as OpenAI's, unless the provider documents that it rejects
+  any prompt above that maximum whatever the output cap: the reservation
+  is only a bound while the provider refuses every longer prompt.
+
+## v0.7.0 — 2026-10-14
+
+A v0.6.0 model table loads unchanged, and a row carrying none of the new
+fields is served as before. What changes for such a row is listed under
+Changed.
+
+### Changed
+
+- `frequency_penalty`, `presence_penalty`, `seed`, `logprobs`,
+  `top_logprobs` and `logit_bias` are dropped on Anthropic and Responses
+  models instead of answering 400, and so is `stop` on Responses models.
+  A chat client sends these by default. The response names what was
+  removed in `X-Modelgate-Dropped-Params`, on JSON and streamed responses
+  and on an upstream error that follows a successful translation, and
+  it also names `temperature` and `top_p` when a row or a
+  `reasoning_effort` displaces them.
+- An assistant message with no text and no tool calls is skipped instead
+  of answering 400, and whitespace-only assistant text is not sent.
+- A request is translated before it takes a concurrency slot or reserves
+  cost, and the output bounds are checked after the rate limit and the
+  model resolve. Client-visible: a request the gateway cannot translate
+  answers 400 even while every slot is taken or a cap is spent, where
+  v0.6.0 answered 429; a request with unusable output bounds for an
+  unknown model answers 404, and for a rate-limited key 429, where
+  v0.6.0 answered 400; and a refused request still holds no shared
+  capacity and books nothing.
+- The gateway's output default is reserved only when a request names
+  neither `max_tokens` nor `max_completion_tokens`; v0.6.0 also reserved
+  it beside a lone `max_completion_tokens`, which now reserves its own
+  cap.
+- A stream cut before the provider reported its prompt size is booked, on
+  the estimated size, at the row's dearest price tier.
+- `logit_bias` and `prompt_cache_key` are forwarded on Chat Completions
+  passthrough models; v0.6.0 discarded both.
+- On a Chat Completions passthrough row, message `content` must be a
+  string, `null` or an array of JSON objects with string `type` fields,
+  and only `text`, `image_url` and `refusal` parts are forwarded; any
+  other part type, such as `file` or `input_audio`, answers `400 invalid
+  message content` before admission. Every part must be an object with
+  exactly one lowercase `type` of `text`, `image_url` or `refusal` and
+  only the keys that type allows (`text`: `type`, `text`,
+  `cache_control`; `image_url`: `type`, `image_url`; `refusal`: `type`,
+  `refusal`), each spelled exactly and at most once; anything else, such
+  as a part with no `type`, a `file`, `file_id`, `input_audio` or unknown
+  key, or a re-cased `Type`, is refused the same way. A part is an image
+  exactly when its `type` is `image_url`. Image parts are charged the
+  per-image allowance. v0.6.0 forwarded such content unread.
+- A `prompt_cache_key` that is not a string is ignored on every row
+  instead of failing the request.
+
+### Added
+
+- Model-table fields, all optional: `default_max_tokens`, `sampling`,
+  `image_input`, `price_tiers` and `cache_ttl`. See the README's model
+  table section.
+- Tiered prices: a request whose prompt exceeds a tier's
+  `above_input_tokens` — uncached, cache-read and cache-write input
+  together — is booked whole at that tier, and admission reserves at the
+  dearest tier.
+- Images on Anthropic and Responses models whose row declares
+  `image_input: true`: `image_url` parts carrying a `data:` URI or an
+  `https://` URL. An inline image must be standard base64 in whole groups
+  of four, with a media type that is exactly `image/jpeg`, `image/png`,
+  `image/gif` or `image/webp`, in lowercase. Any other image is a 400
+  naming what is wrong, and a row without `image_input` answers `400
+  model <id> does not support image input`.
+- Admission charges each image a fixed allowance instead of counting its
+  bytes: 4,784 tokens on Anthropic rows and 36,000 on OpenAI rows.
+  Inline images still need `MAX_BODY_BYTES` raised to be read at all.
+- `cache_ttl: "1h"` asks Anthropic for the one-hour prompt cache on every
+  breakpoint.
+- `prompt_cache_key` is forwarded to OpenAI as a digest namespaced by the
+  gateway key.
+- Startup refuses a row whose `default_max_tokens` exceeds
+  `MAX_OUTPUT_TOKENS`.
+- Built with Go 1.26.9, which fixes the standard-library vulnerabilities
+  `govulncheck` reported against 1.26.6 and 1.26.8.
+
+### Upgrading
+
+- A v0.6.0 model table loads unchanged. No configuration or schema
+  change.
+- The five new row fields are optional. Absent, `default_max_tokens`
+  falls back to `DEFAULT_MAX_TOKENS`, `sampling` is `true` on Anthropic
+  and Chat Completions rows and `false` on Responses rows,
+  `image_input` is `false`, `price_tiers` is one flat price, and
+  `cache_ttl` is `"5m"`.
+- v0.6.0 ignores those fields silently, so deploy v0.7.0 first and the
+  table that uses them second; a table using them under v0.6.0 would
+  serve without the limits, tiers and cache lifetime it declares.
+- Bodies carrying inline images need `MAX_BODY_BYTES` raised, with the
+  reverse proxy's own limit.
+
+## v0.6.0 — 2026-09-25
 
 ### BREAKING
 

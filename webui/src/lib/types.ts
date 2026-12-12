@@ -9,6 +9,7 @@ export interface ApiKey {
   last_used_at: string | null;
   created_at: string;
   created_by: string;
+  web_search: boolean;
   month_spend_usd: number;
 }
 
@@ -21,6 +22,7 @@ export interface CreateKeyRequest {
   models?: string[];
   quota_usd?: number;
   expires_at?: string;
+  web_search?: boolean;
 }
 
 export interface CreateKeyResponse {
@@ -32,6 +34,10 @@ export interface RevokeKeyResponse {
   key: ApiKey;
 }
 
+export interface SetWebSearchResponse {
+  key: ApiKey;
+}
+
 export interface UsageKey {
   id: string;
   label: string;
@@ -39,11 +45,18 @@ export interface UsageKey {
   quota_usd: number | null;
 }
 
+export interface UsageProvider {
+  provider: string;
+  spend_usd: number;
+  budget_usd: number | null;
+}
+
 export interface UsageResponse {
   month: string;
   budget_usd: number;
   spend_usd: number;
   keys: UsageKey[];
+  providers: UsageProvider[];
 }
 
 export interface ConfiguredModel {

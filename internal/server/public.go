@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/SnowballSH/modelgate/internal/accounting"
@@ -42,6 +43,7 @@ func (u Upstreams) breakerFor(providerName string) *provider.Breaker {
 
 type PublicHandler struct {
 	guards           *Guards
+	bodies           *bodyGate
 	table            *models.Table
 	acct             *accounting.Accountant
 	store            *store.Store
@@ -52,6 +54,7 @@ type PublicHandler struct {
 	maxBodyBytes     int64
 	bodyReadTimeout  time.Duration
 	requestDeadline  time.Duration
+	webSearch        bool
 	version          string
 	now              func() time.Time
 }
@@ -61,7 +64,16 @@ type PublicConfig struct {
 	MaxOutputTokens  int
 	MaxBodyBytes     int64
 	BodyReadTimeout  time.Duration
-	RequestDeadline  time.Duration
+	// MaxConcurrentBodies bounds the request bodies read and held at once;
+	// zero bounds them at the guards' concurrency.
+	MaxConcurrentBodies int
+	// MaxBodiesPerKey bounds the body slots one key holds at once; zero
+	// allows a quarter of MaxConcurrentBodies, rounded up.
+	MaxBodiesPerKey int
+	RequestDeadline time.Duration
+	// WebSearchEnabled is the gateway-wide switch for provider-native web
+	// search.
+	WebSearchEnabled bool
 	Version          string
 }
 
@@ -74,8 +86,15 @@ func NewPublicHandler(g *Guards, table *models.Table, acct *accounting.Accountan
 	if cfg.BodyReadTimeout <= 0 {
 		cfg.BodyReadTimeout = defaultBodyReadTimeout
 	}
+	if cfg.MaxConcurrentBodies <= 0 {
+		cfg.MaxConcurrentBodies = cap(g.slots)
+	}
+	if cfg.MaxBodiesPerKey <= 0 {
+		cfg.MaxBodiesPerKey = (cfg.MaxConcurrentBodies + 3) / 4
+	}
 	return &PublicHandler{
 		guards:           g,
+		bodies:           newBodyGate(cfg.MaxConcurrentBodies, cfg.MaxBodiesPerKey, m),
 		table:            table,
 		acct:             acct,
 		store:            s,
@@ -86,6 +105,7 @@ func NewPublicHandler(g *Guards, table *models.Table, acct *accounting.Accountan
 		maxBodyBytes:     cfg.MaxBodyBytes,
 		bodyReadTimeout:  cfg.BodyReadTimeout,
 		requestDeadline:  cfg.RequestDeadline,
+		webSearch:        cfg.WebSearchEnabled,
 		version:          cfg.Version,
 		now:              now,
 	}
@@ -129,6 +149,7 @@ type requestRecord struct {
 	Upstream        string
 	ReasoningEffort string
 	Stream          bool
+	WebSearch       bool
 }
 
 // callUpstream runs one provider call inside the in-flight gauge and the
@@ -166,7 +187,7 @@ func (h *PublicHandler) handleChat(w http.ResponseWriter, r *http.Request, liftB
 		h.metrics.ObserveRequest(outcome, record.Model, elapsed.Seconds())
 		slog.Info("request", "request_id", requestIDFrom(r.Context()), "key_id", record.KeyID,
 			"model", record.Model, "upstream", record.Upstream, "reasoning_effort", record.ReasoningEffort,
-			"stream", record.Stream, "status", outcome, "duration_ms", elapsed.Milliseconds(),
+			"stream", record.Stream, "web_search", record.WebSearch, "status", outcome, "duration_ms", elapsed.Milliseconds(),
 			"version", h.version)
 	}
 	fail := func(code, message string) {
@@ -184,6 +205,20 @@ func (h *PublicHandler) handleChat(w http.ResponseWriter, r *http.Request, liftB
 		return
 	}
 	record.KeyID = key.ID
+	refuse := func(refusal Refusal) {
+		observe(refusal.Code)
+		writeRefusal(w, refusal, refusal.message())
+	}
+	if refusal := h.guards.Throttle(key); refusal != nil {
+		refuse(*refusal)
+		return
+	}
+	releaseBody, refusal := h.bodies.enter(key.ID)
+	if refusal != nil {
+		refuse(*refusal)
+		return
+	}
+	defer releaseBody()
 
 	body, code := h.readBody(w, r, liftBodyDeadline)
 	if code != "" {
@@ -194,15 +229,6 @@ func (h *PublicHandler) handleChat(w http.ResponseWriter, r *http.Request, liftB
 	if err := json.Unmarshal(body, &req); err != nil {
 		fail(CodeInvalidRequest, "invalid JSON body")
 		return
-	}
-	demand, err := worstCaseDemand(req, len(body), h.defaultMaxTokens, h.maxOutputTokens)
-	if err != nil {
-		fail(CodeInvalidRequest, err.Error())
-		return
-	}
-	refuse := func(refusal Refusal) {
-		observe(refusal.Code)
-		writeRefusal(w, refusal, messageForCode(refusal.Code))
 	}
 	model, refusal := h.guards.ResolveModel(key, req.Model)
 	if refusal != nil {
@@ -217,18 +243,49 @@ func (h *PublicHandler) handleChat(w http.ResponseWriter, r *http.Request, liftB
 		ReasoningEffort: effort,
 		Stream:          req.Stream,
 	}
-	if violation := limitViolation(req.Model, model.Limits, req, effort); violation != "" {
+	failResolved := func(message string) {
 		record = resolved
-		fail(CodeInvalidRequest, violation)
+		fail(CodeInvalidRequest, message)
+	}
+	if violation := limitViolation(req.Model, model, req, effort); violation != "" {
+		failResolved(violation)
 		return
 	}
+	search, req, searchRefusal := planWebSearch(h.webSearch, key, req.Model, model, req)
+	if searchRefusal != nil {
+		record = resolved
+		observe(searchRefusal.outcome)
+		writeError(w, CodeInvalidRequest, searchRefusal.message)
+		return
+	}
+	resolved.WebSearch = search.tool != nil
+	plan, err := h.prepare(req, model, key.ID, search.tool)
+	if err != nil {
+		failResolved(err.Error())
+		return
+	}
+	if search.dropped {
+		plan.dropped = append(plan.dropped, droppedWebSearchOptions)
+	}
+	prompt := measurePrompt(len(body), plan.images, imageAllowance(model)).cappedAt(model.MaxInputTokens)
+	demand, err := worstCaseDemand(req, prompt, model.OutputCapDefault(h.defaultMaxTokens), h.maxOutputTokens)
+	if err != nil {
+		failResolved(err.Error())
+		return
+	}
+	demand = withWebSearch(demand, search.row)
 	adm, refusal := h.guards.Admit(r.Context(), key, model, demand)
+	releaseBody()
 	if refusal != nil {
 		refuse(*refusal)
 		return
 	}
 	defer adm.Release()
 	record = resolved
+
+	if len(plan.dropped) > 0 {
+		w.Header().Set(translate.DroppedParamsHeader, strings.Join(plan.dropped, ", "))
+	}
 
 	breaker := h.up.breakerFor(adm.Model.Provider)
 	if !breaker.Allow() {
@@ -244,43 +301,31 @@ func (h *PublicHandler) handleChat(w http.ResponseWriter, r *http.Request, liftB
 	}
 	ctx, cancel := context.WithTimeout(upstreamCtx, h.requestDeadline)
 	defer cancel()
-	call := admittedCall{w: w, r: r, req: req, adm: adm, breaker: breaker, observe: observe, promptBytes: len(body), hidesOutput: mayHideOutput(adm.Model, effort)}
+	plan.serve(ctx, admittedCall{w: w, r: r, req: req, adm: adm, breaker: breaker, observe: observe, prompt: prompt, hidesOutput: mayHideOutput(adm.Model, effort), search: search.row}, fail)
+}
 
-	if adm.Model.Provider == models.ProviderOpenAI {
-		if adm.Model.UpstreamAPI == models.UpstreamResponses {
-			h.chatResponses(ctx, call, fail)
-			return
-		}
-		h.chatOpenAI(ctx, call)
-		return
-	}
-
-	areq, err := translate.ToAnthropic(req, adm.Model.ProviderModel, h.defaultMaxTokens)
-	if err != nil {
-		fail(CodeInvalidRequest, err.Error())
-		return
-	}
-
+func (h *PublicHandler) chatAnthropic(ctx context.Context, call admittedCall, areq anthro.MessagesRequest) {
+	w, r, req, adm := call.w, call.r, call.req, call.adm
 	if req.Stream {
 		h.streamChat(ctx, call, areq)
 		return
 	}
 
 	var aresp anthro.MessagesResponse
-	if !h.callUpstream(breaker, observe, writeProviderError(w), func() (err error) {
+	if !h.callUpstream(call.breaker, call.observe, writeProviderError(w), func() (err error) {
 		aresp, err = h.up.Anthropic.Messages(ctx, areq)
 		return err
 	}) {
 		return
 	}
 
-	h.recordUsage(r.Context(), adm, req.Model, translate.ToStoreUsage(aresp.Usage))
-	if h.callerGone(r, observe) {
+	h.recordUsage(r.Context(), adm, req.Model, translate.ToStoreUsage(aresp.Usage), false)
+	if h.callerGone(r, call.observe) {
 		return
 	}
 	id := "chatcmpl-" + randomHex16()
 	resp := translate.FromAnthropic(aresp, req.Model, h.now().Unix(), id)
-	observe("success")
+	call.observe("success")
 	writeJSONStatus(w, http.StatusOK, resp)
 }
 
@@ -292,14 +337,16 @@ type admittedCall struct {
 	adm         Admission
 	breaker     *provider.Breaker
 	observe     func(string)
-	promptBytes int
+	prompt      promptSize
 	hidesOutput bool
+	// search is the row's web search when the request searches, else nil.
+	search *models.WebSearch
 }
 
 // meter starts the tally for a stream whose upstream request caps output
 // at outputCap tokens.
 func (c admittedCall) meter(outputCap int) streamMeter {
-	m := streamMeter{promptBytes: c.promptBytes}
+	m := streamMeter{prompt: c.prompt, search: c.search}
 	if c.hidesOutput {
 		m.hiddenOutputCap = int64(outputCap)
 	}
@@ -354,17 +401,10 @@ func (h *PublicHandler) callerGone(r *http.Request, observe func(string)) bool {
 	return true
 }
 
-// chatOpenAI forwards the request nearly verbatim: the public wire format
-// is already OpenAI's, so only the model name, the usage capture, and the
-// error surface need modelgate's treatment.
-func (h *PublicHandler) chatOpenAI(ctx context.Context, call admittedCall) {
+// chatOpenAI serves a request already prepared for the Chat Completions
+// passthrough; the usage capture and the error surface are its own.
+func (h *PublicHandler) chatOpenAI(ctx context.Context, call admittedCall, up oai.ChatRequest) {
 	w, r, req, adm := call.w, call.r, call.req, call.adm
-	up := req
-	up.Model = adm.Model.ProviderModel
-	if up.MaxTokens == nil && up.MaxCompletionTokens == nil {
-		cap := h.defaultMaxTokens
-		up.MaxCompletionTokens = &cap
-	}
 
 	if req.Stream {
 		h.streamOpenAI(ctx, call, up)
@@ -379,11 +419,14 @@ func (h *PublicHandler) chatOpenAI(ctx context.Context, call admittedCall) {
 		return
 	}
 
-	h.recordUsage(r.Context(), adm, req.Model, storeUsageFromOAI(resp.Usage))
+	h.recordUsage(r.Context(), adm, req.Model, storeUsageFromOAI(resp.Usage), false)
 	if h.callerGone(r, call.observe) {
 		return
 	}
 	resp.Model = req.Model
+	for i := range resp.Choices {
+		resp.Choices[i].Message.Annotations = translate.WebAnnotations(resp.Choices[i].Message.Annotations)
+	}
 	call.observe("success")
 	writeJSONStatus(w, http.StatusOK, resp)
 }
@@ -410,6 +453,9 @@ func (h *PublicHandler) streamOpenAI(ctx context.Context, call admittedCall, up 
 			}
 			meter.count(chunk)
 			chunk.Model = req.Model
+			for i := range chunk.Choices {
+				chunk.Choices[i].Delta.Annotations = translate.WebAnnotations(chunk.Choices[i].Delta.Annotations)
+			}
 			if err := sw.chunk(chunk); err != nil {
 				return fmt.Errorf("%w: %v", provider.ErrClientAborted, err)
 			}
@@ -470,6 +516,7 @@ func (h *PublicHandler) streamChat(ctx context.Context, call admittedCall, areq 
 				meter.finalUsage = true
 			}
 			chunks, err := st.Next(ev)
+			meter.searches, meter.searchCalls = st.WebSearchesSeen(), st.WebSearchCallsSeen()
 			if err != nil {
 				return fmt.Errorf("%w: %v", provider.ErrUnavailable, err)
 			}
@@ -500,15 +547,10 @@ func (h *PublicHandler) streamChat(ctx context.Context, call admittedCall, areq 
 }
 
 // chatResponses serves a model the table routes through the Responses API,
-// translating in both directions around the same guards the other upstreams
+// translating the answer back around the same guards the other upstreams
 // run under.
-func (h *PublicHandler) chatResponses(ctx context.Context, call admittedCall, fail func(code, message string)) {
+func (h *PublicHandler) chatResponses(ctx context.Context, call admittedCall, rreq oairesp.Request, fail failFunc) {
 	w, r, req, adm := call.w, call.r, call.req, call.adm
-	rreq, err := translate.ToResponses(req, adm.Model.ProviderModel, h.defaultMaxTokens)
-	if err != nil {
-		fail(CodeInvalidRequest, err.Error())
-		return
-	}
 
 	if req.Stream {
 		h.streamResponses(ctx, call, rreq)
@@ -523,7 +565,9 @@ func (h *PublicHandler) chatResponses(ctx context.Context, call admittedCall, fa
 		return
 	}
 
-	h.recordUsage(r.Context(), adm, req.Model, translate.ResponsesStoreUsage(resp.Usage))
+	usage := translate.ResponsesStoreUsage(resp.Usage)
+	usage.WebSearchRequests = translate.ResponsesWebSearches(resp.Output)
+	h.recordUsage(r.Context(), adm, req.Model, usage, false)
 	if h.callerGone(r, call.observe) {
 		return
 	}
@@ -559,6 +603,7 @@ func (h *PublicHandler) streamResponses(ctx context.Context, call admittedCall, 
 				meter.finalUsage = true
 			}
 			chunks, err := st.Next(ev)
+			meter.searches, meter.searchCalls = st.WebSearchesSeen(), st.WebSearchCallsSeen()
 			if err != nil {
 				return fmt.Errorf("%w: %v", provider.ErrUnavailable, err)
 			}
@@ -572,7 +617,9 @@ func (h *PublicHandler) streamResponses(ctx context.Context, call admittedCall, 
 		})
 	})
 	defer func() {
-		h.bookStreamUsage(call.r.Context(), call.adm, req.Model, meter, translate.ResponsesStoreUsage(st.Usage()))
+		usage := translate.ResponsesStoreUsage(st.Usage())
+		usage.WebSearchRequests = st.WebSearches()
+		h.bookStreamUsage(call.r.Context(), call.adm, req.Model, meter, usage)
 	}()
 	if !ok {
 		return
@@ -710,7 +757,7 @@ func messageForCode(code string) string {
 	case CodeBudgetExhausted:
 		return "monthly budget exhausted"
 	case CodeCapReserved:
-		return "the remaining monthly quota or budget is held by requests in flight; retry shortly"
+		return "the remaining monthly quota, budget or provider ceiling is held by requests in flight; retry shortly"
 	case CodeRequestTooLarge:
 		return "request body too large"
 	case CodeRequestTimeout:

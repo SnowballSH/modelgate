@@ -94,6 +94,11 @@ func New(cfg config.Config, static http.Handler) (*Server, error) {
 	if cfg.MaxOutputTokens <= 0 || cfg.DefaultMaxTokens > cfg.MaxOutputTokens {
 		return nil, fmt.Errorf("startup: MAX_OUTPUT_TOKENS %d must be positive and at least DEFAULT_MAX_TOKENS %d", cfg.MaxOutputTokens, cfg.DefaultMaxTokens)
 	}
+	for _, id := range table.IDs() {
+		if model, _ := table.Resolve(id); model.DefaultMaxTokens > cfg.MaxOutputTokens {
+			return nil, fmt.Errorf("startup: MODELS_CONFIG_FILE: model %q: default_max_tokens %d exceeds MAX_OUTPUT_TOKENS %d", id, model.DefaultMaxTokens, cfg.MaxOutputTokens)
+		}
+	}
 	proxySecret, err := LoadProxySecret(cfg.AdminProxySecretFile)
 	if err != nil {
 		return nil, fmt.Errorf("startup: ADMIN_PROXY_SECRET_FILE: %w", err)
@@ -103,17 +108,18 @@ func New(cfg config.Config, static http.Handler) (*Server, error) {
 		return nil, fmt.Errorf("startup: %w", err)
 	}
 
-	st, err := store.Open(cfg.DataDir)
+	st, err := store.Open(cfg.DataDir, table.ProviderByModel())
 	if err != nil {
 		return nil, fmt.Errorf("startup: open store: %w", err)
 	}
 
-	acct := accounting.New(st, cfg.BudgetMonthlyUSD)
+	acct := accounting.New(st, cfg.BudgetMonthlyUSD, cfg.ProviderBudgetsUSD)
 	metrics := NewMetrics(cfg.BudgetMonthlyUSD)
 	if ks, err := st.ListKeys(context.Background()); err == nil {
 		metrics.SetKeyCount(float64(len(ks)))
 	}
 	metrics.TrackMonthSpend(st, time.Now)
+	metrics.TrackProviderSpend(acct, time.Now)
 	var up Upstreams
 	if key, ok := apiKeys[models.ProviderAnthropic]; ok {
 		up.Anthropic = provider.NewClient(cfg.AnthropicBaseURL, key, &http.Client{})
@@ -135,11 +141,14 @@ func New(cfg config.Config, static http.Handler) (*Server, error) {
 	s.public = httpServer(NewPublicHandler(
 		guards, table, acct, st, up, metrics,
 		PublicConfig{
-			DefaultMaxTokens: cfg.DefaultMaxTokens,
-			MaxOutputTokens:  cfg.MaxOutputTokens,
-			MaxBodyBytes:     cfg.MaxBodyBytes,
-			RequestDeadline:  cfg.RequestDeadline,
-			Version:          version,
+			DefaultMaxTokens:    cfg.DefaultMaxTokens,
+			MaxOutputTokens:     cfg.MaxOutputTokens,
+			MaxBodyBytes:        cfg.MaxBodyBytes,
+			MaxConcurrentBodies: cfg.MaxConcurrentBodies,
+			MaxBodiesPerKey:     cfg.MaxBodiesPerKey,
+			RequestDeadline:     cfg.RequestDeadline,
+			WebSearchEnabled:    cfg.WebSearchEnabled,
+			Version:             version,
 		}, time.Now))
 	s.admin = httpServer(NewAdminHandler(
 		st, acct, table, metrics, boundary,
@@ -154,7 +163,7 @@ func New(cfg config.Config, static http.Handler) (*Server, error) {
 		return nil, fmt.Errorf("startup: ADMIN_ADDR: %w", err)
 	}
 	slog.Info("modelgate starting", "version", version,
-		"models", len(table.IDs()), "budget_usd", cfg.BudgetMonthlyUSD,
+		"models", len(table.IDs()), "budget_usd", cfg.BudgetMonthlyUSD, "web_search_enabled", cfg.WebSearchEnabled,
 		"public_addr", cfg.PublicAddr, "admin_addr", cfg.AdminAddr, "metrics_addr", cfg.MetricsAddr)
 	if cfg.MetricsAddr != "" {
 		mux := http.NewServeMux()
