@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.9.2 — 2026-12-13
+
+No behaviour change is intended: v0.9.1 rebuilt on a patched toolchain
+and current dependencies. The store and the model table are untouched.
+
+### Security
+
+- `go.mod` and the build image require Go 1.26.12, which fixes three
+  `net/http` advisories govulncheck reports as reachable through
+  `provider.Client.do`: GO-2026-7049 (an HTTPS-proxy HTTP/2 connection
+  pooled under the target's authority), GO-2026-7051 (excessive CPU in
+  IDNA processing) and GO-2026-7052 (excessive CPU in `ReverseProxy`
+  forwarding many trailers).
+
+### Changed
+
+- `modernc.org/sqlite` 1.57.0 → 1.64.0 (the store's driver).
+- The admin UI is rebuilt with svelte 5.57.1 and vite 7.3.7.
+- The integration tests' client, `openai-go`, 3.52.0 → 3.111.0; the
+  gateway itself does not link it.
+
 ## v0.9.1 — 2026-11-29
 
 No behaviour change: v0.9.0 rebuilt on a patched toolchain. The store and
