@@ -2,8 +2,8 @@
 
 ## v0.9.2 — 2026-12-13
 
-No behaviour change is intended: v0.9.1 rebuilt on a patched toolchain and current
-dependencies. The store and the model table are untouched.
+No behaviour change is intended: v0.9.1 rebuilt on a patched toolchain
+and current dependencies. The store and the model table are untouched.
 
 ### Security
 
