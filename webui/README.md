@@ -7,5 +7,6 @@ fonts are bundled.
 
 Built with Svelte 5, Vite, Tailwind CSS 4, and
 [Foundation UI](https://github.com/SnowballSH/foundationui). Rebuild
-with `npm ci && npm run build` (Node 22+); the output in `dist/` is
-committed and embedded by the Go server.
+with `bun install && bun run build`, using the Bun version pinned by
+`packageManager` in `package.json`; the output in `dist/` is committed and
+embedded by the Go server.
