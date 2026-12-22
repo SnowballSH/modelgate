@@ -61,7 +61,7 @@ A container image is published as `ghcr.io/snowballsh/modelgate` on each
 tag, tagged with the version and `latest`, and built with the tag as the
 version `modelgate --version` prints (an unreleased build prints `dev`).
 The pre-built admin UI is checked in under `webui/dist`, so
-`go build ./cmd/modelgate` needs no Node toolchain.
+`go build ./cmd/modelgate` needs no JavaScript toolchain.
 
 ## Listeners
 
@@ -670,7 +670,7 @@ go test -race -tags integration ./internal/integration/...
 
 Integration tests run the built server against fake upstreams and the
 official `openai-go` client. After changing `webui/src`, rebuild the UI
-with `npm ci && npm run build` in `webui/` and commit `webui/dist`; CI
+with `bun install && bun run build` in `webui/` and commit `webui/dist`; CI
 rebuilds it and fails if any file differs, appears or disappears.
 
 ## License
