@@ -112,6 +112,16 @@ func TestOpenRouterRequestCarriesTheRowsRoutingAndOneCap(t *testing.T) {
 	}
 }
 
+func TestOpenRouterRefusesServerTools(t *testing.T) {
+	env, auth := newOpenRouterEnv(t, 5, answering(fmt.Sprintf(glmAnswer, 0)))
+	if rec := doDual(env.dualEnv, auth, glmBody(`,"tools":[{"type":"openrouter:web_search"}]`)); rec.Code != http.StatusBadRequest || len(env.sent) != 0 {
+		t.Errorf("status = %d after %d upstream calls, want 400 and none", rec.Code, len(env.sent))
+	}
+	if rec := doDual(env.dualEnv, auth, glmBody(`,"tools":[{"type":"function","function":{"name":"f"}}]`)); rec.Code != http.StatusOK {
+		t.Errorf("a function tool answered %d", rec.Code)
+	}
+}
+
 func TestOpenRouterBooksTheLargerOfTableAndReportedCost(t *testing.T) {
 	const tableCost = (1000*1.4 + 100*4.4) / 1e6
 	for reported, want := range map[float64]float64{0: tableCost, 0.0001: tableCost, 0.75: 0.75} {

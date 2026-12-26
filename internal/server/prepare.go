@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/SnowballSH/modelgate/internal/models"
 	"github.com/SnowballSH/modelgate/internal/oai"
@@ -52,6 +53,11 @@ func (h *PublicHandler) prepare(req oai.ChatRequest, model models.Model, keyID s
 		if err != nil {
 			return preparedCall{}, err
 		}
+		if model.Provider == models.ProviderOpenRouter {
+			if err := refuseServerTools(req.Tools); err != nil {
+				return preparedCall{}, err
+			}
+		}
 		up := passthroughRequest(req, model, outputCap, cacheKey)
 		client := h.completerFor(model)
 		return preparedCall{
@@ -62,6 +68,18 @@ func (h *PublicHandler) prepare(req oai.ChatRequest, model models.Model, keyID s
 			},
 		}, nil
 	}
+}
+
+// refuseServerTools keeps out the tools OpenRouter runs and bills itself:
+// their cost is not reserved, the key's web-search switch does not govern them
+// and their backends are outside the row's zero-retention routing.
+func refuseServerTools(tools []oai.Tool) error {
+	for _, tool := range tools {
+		if tool.Type != "function" {
+			return fmt.Errorf("unsupported tool type: %q", tool.Type)
+		}
+	}
+	return nil
 }
 
 func (h *PublicHandler) completerFor(model models.Model) chatCompleter {

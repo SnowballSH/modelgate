@@ -175,7 +175,10 @@ carries OpenRouter's `provider` object:
 
 - `only`: the row's hosts. Pick hosts that share the row's prices. A bare
   slug also matches that host's variants and service tiers.
-- `zdr: true` and `data_collection: "deny"`: zero-retention endpoints only.
+- `zdr: true` and `data_collection: "deny"`: zero-retention endpoints. They
+  also admit OpenRouter's Safety Retention endpoints, which may keep prompts
+  to prevent abuse, unless the OpenRouter account's privacy setting is **ZDR
+  only**. Set it before using the provider.
 - `max_price`: the row's dearest input and output prices. A host that
   raises its price stops being used, and with none left the request fails.
 
@@ -188,12 +191,17 @@ A client's own `provider` object is ignored. Other differences from an
   OpenRouter reports, whichever is higher.
 - OpenRouter can report a failure inside a 200. It is answered, counted and
   logged as the failure it is, and any usage it reports is booked. It is
-  retried only when nothing was streamed or charged.
-- Reasoning is not forwarded. A cut stream is booked at its whole output
-  cap, since hidden reasoning may have been billed.
+  retried only when it delivered no output and reported no usage.
+- A call that ends with no output and no reported usage books nothing, though
+  OpenRouter may still charge for its prompt. Set a credit limit on the key at
+  OpenRouter as the backstop.
+- Reasoning is not forwarded. A stream cut after its first chunk is booked at
+  its whole output cap, since hidden reasoning may have been billed.
+- Only `function` tools are accepted. OpenRouter runs and bills its own server
+  tools, which no reservation covers.
 - A flagged prompt or a refusal answers 400 and does not count toward the
   circuit breaker. Missing credit or a spent key limit is a
-  `provider_auth_error`.
+  `provider_auth_error`; a full in-flight budget is a rate limit.
 - A host may ignore `stop`, `seed` or the penalties, and nothing reports it.
 
 A current table, at the providers' published prices:
@@ -567,7 +575,7 @@ A request that searches reserves and books more; see
 A stream cut before its final usage event is booked from an estimate:
 output of at least one token per four streamed characters, and the whole
 output cap when the call can bill output it never streams (every
-Responses call, and any call with a `reasoning_effort`), and input of one
+Responses or OpenRouter call, and any call with a `reasoning_effort`), and input of one
 token per four bytes of text plus each image's allowance, at most the
 row's `max_input_tokens`. A non-streaming call keeps running when the
 client hangs up, because the provider bills it either way, and its real
@@ -646,7 +654,7 @@ when its outcome is known — pre-admission rejections included:
 | `request_id` | the `X-Request-ID` the response carries |
 | `key_id` | the key's id, empty when authentication failed |
 | `model` | the resolved model id, `unknown` until admission resolves it |
-| `upstream` | `chat_completions` or `responses` on OpenAI models; empty on Anthropic models and when admission failed |
+| `upstream` | `chat_completions` or `responses` on OpenAI and OpenRouter models; empty on Anthropic models and when admission failed |
 | `reasoning_effort` | the canonical effort, empty when the request named none or one outside the vocabulary |
 | `stream` | whether the client asked for a stream |
 | `web_search` | whether the request was sent with provider-native web search |
@@ -658,8 +666,8 @@ model table and `reasoning_effort` against the accepted vocabulary before
 either is logged.
 
 When an upstream answers 4xx or 5xx its error is logged at WARN
-(`anthropic upstream rejected the request`, or `openai upstream rejected
-the request`) with the status and the upstream's message, redacted of
+(`anthropic`, `openai` or `openrouter`, then `upstream rejected the
+request`) with the status and the upstream's message, redacted of
 credential-shaped text and truncated to 512 bytes. A 401 or 403 logs no
 message, since those bodies can quote the refused key. Request bodies are
 never logged.

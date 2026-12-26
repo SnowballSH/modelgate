@@ -8,11 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/SnowballSH/modelgate/internal/oai"
 )
-
-const maxOpenRouterAnswer = 32 << 20
 
 // OpenRouterRouting is the provider object OpenRouter picks a host by. It is
 // built from the model table alone: a client's own provider object is never
@@ -37,12 +36,32 @@ type openRouterRequest struct {
 
 // openRouterExtras are the fields OpenRouter adds to a Chat Completions
 // answer or chunk: what it charged, and the failure of a request whose 200
-// was sent before the host failed.
+// was sent before the host failed. A failure after some output is reported on
+// the choice instead of the answer.
 type openRouterExtras struct {
-	Error *upstreamErrorBody `json:"error"`
+	Error   *upstreamErrorBody `json:"error"`
+	Choices []struct {
+		Error        *upstreamErrorBody `json:"error"`
+		FinishReason string             `json:"finish_reason"`
+	} `json:"choices"`
 	Usage *struct {
 		Cost float64 `json:"cost"`
 	} `json:"usage"`
+}
+
+func (e openRouterExtras) failure() *upstreamErrorBody {
+	if e.Error != nil {
+		return e.Error
+	}
+	for _, choice := range e.Choices {
+		if choice.Error != nil {
+			return choice.Error
+		}
+		if choice.FinishReason == "error" {
+			return &upstreamErrorBody{}
+		}
+	}
+	return nil
 }
 
 func (e openRouterExtras) cost() float64 {
@@ -91,7 +110,7 @@ func (r RoutedOpenRouter) Chat(ctx context.Context, req oai.ChatRequest) (oai.Ch
 	var resp oai.ChatResponse
 	err = r.client.stream(func() (charged bool, status int, err error) {
 		resp, status, err = r.chatOnce(ctx, body)
-		return resp.Usage != (oai.Usage{}), status, err
+		return resp.Usage != (oai.Usage{}) || len(resp.Choices) > 0, status, err
 	})
 	return resp, err
 }
@@ -102,7 +121,7 @@ func (r RoutedOpenRouter) chatOnce(ctx context.Context, body []byte) (oai.ChatRe
 		return oai.ChatResponse{}, status, err
 	}
 	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, maxOpenRouterAnswer))
+	raw, err := io.ReadAll(res.Body)
 	if err != nil {
 		return oai.ChatResponse{}, status, mapTransportError(ctx, err)
 	}
@@ -112,8 +131,8 @@ func (r RoutedOpenRouter) chatOnce(ctx context.Context, body []byte) (oai.ChatRe
 		return oai.ChatResponse{}, status, fmt.Errorf("%w: decode response", ErrUnavailable)
 	}
 	resp.Usage.CostUSD = extras.cost()
-	if extras.Error != nil {
-		status, err := inBodyFailure(*extras.Error)
+	if failure := extras.failure(); failure != nil {
+		status, err := inBodyFailure(*failure)
 		return resp, status, err
 	}
 	return resp, status, nil
@@ -126,27 +145,39 @@ func (r RoutedOpenRouter) ChatStream(ctx context.Context, req oai.ChatRequest, e
 		return err
 	}
 	return r.client.stream(func() (bool, int, error) {
-		return r.client.chatStreamOnce(ctx, body, decodeOpenRouterChunk, each)
+		return r.client.chatStreamOnce(ctx, body, openRouterChunkDecoder(), each)
 	})
 }
 
-// decodeOpenRouterChunk keeps only a failed chunk's usage: its choice is an
-// empty delta that would read as a finished answer.
-func decodeOpenRouterChunk(payload []byte) (oai.ChatChunk, int, error) {
-	var chunk oai.ChatChunk
-	var extras openRouterExtras
-	if errors.Join(json.Unmarshal(payload, &chunk), json.Unmarshal(payload, &extras)) != nil {
-		return oai.ChatChunk{}, http.StatusOK, errMalformedChunk
+// openRouterChunkDecoder decodes one stream. It restores OpenAI's usage chunk,
+// which has no choices: OpenRouter's repeats the finished one. A failed chunk
+// keeps only its usage, since its empty delta would read as a finished answer.
+func openRouterChunkDecoder() chunkDecoder {
+	finished := false
+	return func(payload []byte) (oai.ChatChunk, int, error) {
+		var chunk oai.ChatChunk
+		var extras openRouterExtras
+		if errors.Join(json.Unmarshal(payload, &chunk), json.Unmarshal(payload, &extras)) != nil {
+			return oai.ChatChunk{}, http.StatusOK, errMalformedChunk
+		}
+		if chunk.Usage != nil {
+			chunk.Usage.CostUSD = extras.cost()
+		}
+		if failure := extras.failure(); failure != nil {
+			chunk.Choices = []oai.ChunkChoice{}
+			status, err := inBodyFailure(*failure)
+			return chunk, status, err
+		}
+		if finished && chunk.Usage != nil && !slices.ContainsFunc(chunk.Choices, carriesOutput) {
+			chunk.Choices = []oai.ChunkChoice{}
+		}
+		finished = finished || slices.ContainsFunc(chunk.Choices, func(c oai.ChunkChoice) bool { return c.FinishReason != nil })
+		return chunk, http.StatusOK, nil
 	}
-	if chunk.Usage != nil {
-		chunk.Usage.CostUSD = extras.cost()
-	}
-	if extras.Error != nil {
-		chunk.Choices = []oai.ChunkChoice{}
-		status, err := inBodyFailure(*extras.Error)
-		return chunk, status, err
-	}
-	return chunk, http.StatusOK, nil
+}
+
+func carriesOutput(c oai.ChunkChoice) bool {
+	return c.Delta.Content != "" || c.Delta.Refusal != nil || len(c.Delta.ToolCalls) > 0 || len(c.Delta.Annotations) > 0
 }
 
 func inBodyFailure(body upstreamErrorBody) (int, error) {
@@ -163,15 +194,13 @@ func rejectOpenRouter(path string, status int, upstream upstreamError) error {
 		message = ""
 	}
 	slog.Warn("openrouter upstream rejected the request", "path", path, "status", status,
-		"error_type", upstream.ErrorType, "message", message)
+		"error_type", upstream.ErrorType, "limit_source", upstream.LimitSource, "message", message)
 	return classifyOpenRouter(status, upstream)
 }
 
 func classifyOpenRouter(status int, upstream upstreamError) error {
 	class := func(sentinel error) error { return fmt.Errorf("%w: status %d", sentinel, status) }
 	switch upstream.ErrorType {
-	case "authentication", "payment_required", "permission_denied":
-		return class(ErrAuth)
 	case "content_policy_violation", "refusal":
 		return class(ErrInvalidRequest)
 	case "context_length_exceeded":
@@ -181,7 +210,13 @@ func classifyOpenRouter(status int, upstream upstreamError) error {
 	case "provider_overloaded", "provider_unavailable", "server":
 		return class(ErrUnavailable)
 	}
-	if status == http.StatusPaymentRequired {
+	switch {
+	case upstream.LimitSource == "openrouter_in_flight_budget":
+		return class(ErrRateLimited)
+	case upstream.Flagged:
+		return class(ErrInvalidRequest)
+	case status == http.StatusPaymentRequired,
+		slices.Contains([]string{"authentication", "payment_required", "permission_denied"}, upstream.ErrorType):
 		return class(ErrAuth)
 	}
 	return upstream.classify(status)

@@ -64,6 +64,11 @@ func TestOpenRouterErrorClasses(t *testing.T) {
 		errorType string
 		want      error
 	}{
+		{402, `","limit_source":"openrouter_in_flight_budget`, ErrRateLimited},
+		{402, `payment_required","limit_source":"openrouter_in_flight_budget`, ErrRateLimited},
+		{402, `","limit_source":"openrouter_credits`, ErrAuth},
+		{403, `","limit_source":"openrouter_key_limit`, ErrAuth},
+		{403, `","flagged_input":"x`, ErrInvalidRequest},
 		{402, "payment_required", ErrAuth},
 		{402, "", ErrAuth},
 		{403, "permission_denied", ErrAuth},
@@ -75,7 +80,7 @@ func TestOpenRouterErrorClasses(t *testing.T) {
 		{400, "invalid_request", ErrInvalidRequest},
 	}
 	for _, tc := range cases {
-		body := fmt.Sprintf(`{"error":{"code":%d,"message":"nope","metadata":{"error_type":%q}}}`, tc.status, tc.errorType)
+		body := fmt.Sprintf(`{"error":{"code":%d,"message":"nope","metadata":{"error_type":"%s"}}}`, tc.status, tc.errorType)
 		for place, httpStatus := range map[string]int{"status": tc.status, "inside a 200": 200} {
 			t.Run(fmt.Sprintf("%d %s %s", tc.status, tc.errorType, place), func(t *testing.T) {
 				routed := openRouterServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +105,8 @@ func TestOpenRouterRetriesAnInBodyFailureOnlyWhenNothingWasCharged(t *testing.T)
 	}{
 		{"free", `{` + failure + `}`, 2, 0.5, false},
 		{"charged", `{` + failure + `,"usage":{"prompt_tokens":10,"cost":0.25}}`, 1, 0.25, true},
+		{"partial answer", `{"choices":[{"message":{"content":"par"},"finish_reason":"error",` + failure + `}],"usage":{"cost":0.25}}`, 1, 0.25, true},
+		{"partial answer without usage", `{"choices":[{"message":{"content":"par"},"finish_reason":"error"}]}`, 1, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -139,6 +146,39 @@ func TestOpenRouterStreamFailureIsAnErrorAndKeepsItsUsage(t *testing.T) {
 	}
 	if len(chunks) != 2 || len(chunks[1].Choices) != 0 || chunks[1].Usage == nil || chunks[1].Usage.CostUSD != 0.125 {
 		t.Fatalf("chunks = %+v", chunks)
+	}
+}
+
+func TestOpenRouterUsageChunkCarriesNoRepeatedChoice(t *testing.T) {
+	const usage = `"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11,"cost":0.125}`
+	for name, lines := range map[string][]string{
+		"repeated finish": {
+			`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`,
+			`{"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],` + usage + `}`,
+		},
+		"only finish": {`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],` + usage + `}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			routed := openRouterServer(t, func(w http.ResponseWriter, r *http.Request) {
+				for _, line := range lines {
+					fmt.Fprintf(w, "data: %s\n\n", line)
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			})
+			finishes, usages := 0, 0
+			if err := routed.ChatStream(t.Context(), chatRequest(), func(c oai.ChatChunk) error {
+				finishes += len(c.Choices)
+				if c.Usage != nil {
+					usages++
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if finishes != 1 || usages != 1 {
+				t.Errorf("finishes = %d, usage chunks = %d, want one of each", finishes, usages)
+			}
+		})
 	}
 }
 
