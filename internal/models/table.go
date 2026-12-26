@@ -21,12 +21,13 @@ type Pricing struct {
 }
 
 const (
-	ProviderAnthropic = "anthropic"
-	ProviderOpenAI    = "openai"
+	ProviderAnthropic  = "anthropic"
+	ProviderOpenAI     = "openai"
+	ProviderOpenRouter = "openrouter"
 )
 
 // Providers lists every provider a model table may name.
-var Providers = []string{ProviderAnthropic, ProviderOpenAI}
+var Providers = []string{ProviderAnthropic, ProviderOpenAI, ProviderOpenRouter}
 
 const (
 	UpstreamChatCompletions = "chat_completions"
@@ -72,6 +73,9 @@ type Model struct {
 	CacheTTL         string
 	// WebSearch is nil on a row that cannot search.
 	WebSearch *WebSearch
+	// OpenRouterHosts are the only hosts an openrouter row may be served by,
+	// nil on every other row.
+	OpenRouterHosts []string
 }
 
 func (m Model) OutputCapDefault(gatewayDefault int) int {
@@ -110,15 +114,20 @@ type modelEntry struct {
 	UpstreamAPI   string `json:"upstream_api"`
 	ProviderModel string `json:"provider_model"`
 	priceEntry
-	ForcedToolChoice *bool           `json:"forced_tool_choice"`
-	ReasoningEfforts []string        `json:"reasoning_efforts"`
-	DefaultMaxTokens *int            `json:"default_max_tokens"`
-	Sampling         *bool           `json:"sampling"`
-	ImageInput       *bool           `json:"image_input"`
-	PriceTiers       []tierEntry     `json:"price_tiers"`
-	CacheTTL         *string         `json:"cache_ttl"`
-	MaxInputTokens   *int64          `json:"max_input_tokens"`
-	WebSearch        *webSearchEntry `json:"web_search"`
+	ForcedToolChoice *bool            `json:"forced_tool_choice"`
+	ReasoningEfforts []string         `json:"reasoning_efforts"`
+	DefaultMaxTokens *int             `json:"default_max_tokens"`
+	Sampling         *bool            `json:"sampling"`
+	ImageInput       *bool            `json:"image_input"`
+	PriceTiers       []tierEntry      `json:"price_tiers"`
+	CacheTTL         *string          `json:"cache_ttl"`
+	MaxInputTokens   *int64           `json:"max_input_tokens"`
+	WebSearch        *webSearchEntry  `json:"web_search"`
+	OpenRouter       *openRouterEntry `json:"openrouter"`
+}
+
+type openRouterEntry struct {
+	Only []string `json:"only"`
 }
 
 // LoadTable reads the model pricing table at path. Cost accounting fails
@@ -128,10 +137,11 @@ type modelEntry struct {
 // unknown reasoning_efforts, or an out-of-range default_max_tokens, unusable
 // price_tiers or cache_ttl, or a non-positive max_input_tokens or one at or
 // below a tier threshold, or a web_search block that is incomplete, out of
-// range or names a tool the row's upstream does not take, yields an error and
+// range or names a tool the row's upstream does not take, or an openrouter row
+// without pinned hosts, yields an error and
 // no table. An omitted provider
 // means anthropic, an omitted upstream_api means chat_completions on openai
-// models and nothing on anthropic ones, and omitted limits refuse nothing.
+// and openrouter models and nothing on anthropic ones, and omitted limits refuse nothing.
 // Fields this build does not know are ignored, so a newer table still loads.
 func LoadTable(path string) (*Table, error) {
 	data, err := os.ReadFile(path)
@@ -169,9 +179,10 @@ func (e modelEntry) validate() (Model, error) {
 	}
 	upstream := e.UpstreamAPI
 	switch {
-	case upstream == "" && provider == ProviderOpenAI:
+	case upstream == "" && provider != ProviderAnthropic:
 		upstream = UpstreamChatCompletions
 	case upstream == "":
+	case provider == ProviderOpenRouter && upstream == UpstreamChatCompletions:
 	case provider != ProviderOpenAI:
 		return Model{}, fmt.Errorf("upstream_api is only valid for openai models")
 	case upstream != UpstreamChatCompletions && upstream != UpstreamResponses:
@@ -206,6 +217,10 @@ func (e modelEntry) validate() (Model, error) {
 		return Model{}, err
 	}
 	pricing, tiers = withSearchFee(pricing, tiers, search)
+	hosts, err := e.OpenRouter.validate(provider)
+	if err != nil {
+		return Model{}, err
+	}
 	return Model{
 		Provider:         provider,
 		UpstreamAPI:      upstream,
@@ -219,7 +234,24 @@ func (e modelEntry) validate() (Model, error) {
 		ImageInput:       e.ImageInput != nil && *e.ImageInput,
 		CacheTTL:         cacheTTL,
 		WebSearch:        search,
+		OpenRouterHosts:  hosts,
 	}, nil
+}
+
+// validate requires the pinned hosts on openrouter rows: without them the
+// price would be whatever host OpenRouter picked.
+func (e *openRouterEntry) validate(provider string) ([]string, error) {
+	switch {
+	case provider != ProviderOpenRouter && e == nil:
+		return nil, nil
+	case provider != ProviderOpenRouter:
+		return nil, errors.New("openrouter is only valid for openrouter models")
+	case e == nil || len(e.Only) == 0:
+		return nil, errors.New("openrouter.only must name at least one host")
+	case slices.Contains(e.Only, ""):
+		return nil, errors.New("openrouter.only names an empty host")
+	}
+	return slices.Clone(e.Only), nil
 }
 
 func (e priceEntry) pricing() (Pricing, error) {

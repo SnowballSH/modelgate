@@ -18,6 +18,8 @@ type Config struct {
 	AnthropicBaseURL                   string
 	OpenAIAPIKeyFile                   string
 	OpenAIBaseURL                      string
+	OpenRouterAPIKeyFile               string
+	OpenRouterBaseURL                  string
 	ModelsConfigFile                   string
 	BudgetMonthlyUSD                   float64
 	ProviderBudgetsUSD                 map[string]float64
@@ -48,6 +50,8 @@ func Load(getenv func(string) string) (Config, error) {
 		AnthropicBaseURL:      withDefault(getenv("ANTHROPIC_BASE_URL"), "https://api.anthropic.com"),
 		OpenAIAPIKeyFile:      getenv("OPENAI_API_KEY_FILE"),
 		OpenAIBaseURL:         withDefault(getenv("OPENAI_BASE_URL"), "https://api.openai.com"),
+		OpenRouterAPIKeyFile:  getenv("OPENROUTER_API_KEY_FILE"),
+		OpenRouterBaseURL:     withDefault(getenv("OPENROUTER_BASE_URL"), "https://openrouter.ai/api"),
 		ModelsConfigFile:      getenv("MODELS_CONFIG_FILE"),
 		AdminIdentityHeader:   withDefault(getenv("ADMIN_IDENTITY_HEADER"), "Remote-User"),
 		AdminAllowedUsers:     splitList(getenv("ADMIN_ALLOWED_USERS")),

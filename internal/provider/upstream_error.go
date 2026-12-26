@@ -30,6 +30,41 @@ type upstreamError struct {
 	Code      string
 	Message   string
 	RequestID string
+	// ErrorType is OpenRouter's error.metadata.error_type; other providers send
+	// none.
+	ErrorType string
+}
+
+// upstreamErrorBody is the wire form of the error object. Code is a string
+// from OpenAI and the numeric status from OpenRouter.
+type upstreamErrorBody struct {
+	Type     string          `json:"type"`
+	Code     json.RawMessage `json:"code"`
+	Message  string          `json:"message"`
+	Metadata struct {
+		ErrorType string `json:"error_type"`
+	} `json:"metadata"`
+}
+
+func (b upstreamErrorBody) sanitized() upstreamError {
+	var code string
+	_ = json.Unmarshal(b.Code, &code)
+	return upstreamError{
+		Type:      sanitize(b.Type),
+		Code:      sanitize(code),
+		Message:   sanitize(b.Message),
+		ErrorType: sanitize(b.Metadata.ErrorType),
+	}
+}
+
+// status is the numeric code of an error carried inside a 200, or 502 when
+// it names no failing status.
+func (b upstreamErrorBody) status() int {
+	var status int
+	if json.Unmarshal(b.Code, &status) != nil || status < http.StatusBadRequest || status > 599 {
+		return http.StatusBadGateway
+	}
+	return status
 }
 
 func readUpstreamError(body io.Reader) upstreamError {
@@ -38,22 +73,13 @@ func readUpstreamError(body io.Reader) upstreamError {
 		return upstreamError{}
 	}
 	var parsed struct {
-		Error struct {
-			Type    string          `json:"type"`
-			Code    json.RawMessage `json:"code"`
-			Message string          `json:"message"`
-		} `json:"error"`
-		RequestID string `json:"request_id"`
+		Error     upstreamErrorBody `json:"error"`
+		RequestID string            `json:"request_id"`
 	}
 	if json.Unmarshal(raw, &parsed) == nil && parsed.Error.Message != "" {
-		var code string
-		_ = json.Unmarshal(parsed.Error.Code, &code)
-		return upstreamError{
-			Type:      sanitize(parsed.Error.Type),
-			Code:      sanitize(code),
-			Message:   sanitize(parsed.Error.Message),
-			RequestID: sanitize(parsed.RequestID),
-		}
+		upstream := parsed.Error.sanitized()
+		upstream.RequestID = sanitize(parsed.RequestID)
+		return upstream
 	}
 	return upstreamError{Message: sanitize(strings.TrimSpace(string(raw)))}
 }

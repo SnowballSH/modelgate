@@ -1,13 +1,14 @@
 # modelgate
 
-A single-binary, OpenAI-compatible LLM gateway in front of Anthropic and
-OpenAI. It issues its own revocable client keys and meters spend per key
+A single-binary, OpenAI-compatible LLM gateway in front of Anthropic,
+OpenAI and OpenRouter. It issues its own revocable client keys and meters spend per key
 and globally against hard monthly ceilings, so one set of provider
 credentials can serve many clients without being handed to any of them.
 Requests for Anthropic models are translated to the Anthropic Messages
 API (streaming included); OpenAI models go to Chat Completions, or to the
-Responses API when the model table says so, with modelgate supplying the
-model name, spend accounting, and error responses. A key-management page
+Responses API when the model table says so; OpenRouter models go to its
+Chat Completions API, pinned to the hosts the table names. modelgate
+supplies the model name, spend accounting, and error responses. A key-management page
 is embedded in the binary.
 
 The per-field contract for every upstream — what is translated, passed
@@ -90,6 +91,7 @@ partial startup — and it refuses before any port opens.
 | `BUDGET_MONTHLY_USD` | Global hard spend ceiling per UTC calendar month | Required; a positive finite number (`0`, negatives, `NaN` and `Inf` are refused) |
 | `BUDGET_MONTHLY_USD_ANTHROPIC` | Hard spend ceiling per UTC calendar month for the table's `anthropic` models, on top of the global budget | Unset: no ceiling of its own; otherwise validated like `BUDGET_MONTHLY_USD` |
 | `BUDGET_MONTHLY_USD_OPENAI` | The same for the table's `openai` models | Unset: no ceiling of its own; otherwise validated like `BUDGET_MONTHLY_USD` |
+| `BUDGET_MONTHLY_USD_OPENROUTER` | The same for the table's `openrouter` models | Unset: no ceiling of its own; otherwise validated like `BUDGET_MONTHLY_USD` |
 | `ADMIN_ALLOWED_USERS` | Comma-separated identities allowed on the admin listener, matched exactly; blanks are dropped | Required, at least one identity |
 | `ADMIN_PROXY_SECRET_FILE` | File holding the secret the reverse proxy sends as `X-Modelgate-Proxy-Secret`; trailing CR/LF characters are trimmed | Required; the secret must be at least 32 bytes |
 | `ADMIN_IDENTITY_HEADER` | Header carrying the authenticated identity | `Remote-User` |
@@ -97,6 +99,8 @@ partial startup — and it refuses before any port opens.
 | `ANTHROPIC_BASE_URL` | Anthropic origin | `https://api.anthropic.com` |
 | `OPENAI_API_KEY_FILE` | OpenAI credential file | Required when the table has an OpenAI model; must be non-empty |
 | `OPENAI_BASE_URL` | OpenAI origin | `https://api.openai.com` |
+| `OPENROUTER_API_KEY_FILE` | OpenRouter credential file | Required when the table has an OpenRouter model; must be non-empty |
+| `OPENROUTER_BASE_URL` | OpenRouter API base, without `/v1` | `https://openrouter.ai/api` |
 | `DEFAULT_MAX_TOKENS` | Output cap sent when a request names none and the model's row sets no `default_max_tokens` | `4096`; a positive integer no larger than `MAX_OUTPUT_TOKENS` |
 | `MAX_OUTPUT_TOKENS` | Largest output (`n` × the cap) a request may ask for; larger requests get a 400 | `128000`; a positive integer |
 | `MAX_BODY_BYTES` | Public request body limit | `1048576` (1 MiB); a positive integer |
@@ -123,8 +127,9 @@ request can never run.
 
 | Field | Meaning |
 |---|---|
-| `provider` | `anthropic` (the default) or `openai`. |
-| `upstream_api` | Which OpenAI API serves the model: `chat_completions` (the default) or `responses`. Valid on `openai` models only; an unknown value, or any value on an Anthropic model, refuses the table. |
+| `provider` | `anthropic` (the default), `openai` or `openrouter`. |
+| `openrouter` | Required on `openrouter` rows and refused on others: `{"only": [...]}`, the OpenRouter host slugs that may serve the model. See [OpenRouter](#openrouter). |
+| `upstream_api` | Which OpenAI API serves the model: `chat_completions` (the default) or `responses`. An `openrouter` model takes only `chat_completions`. An unknown value, or any value on an Anthropic model, refuses the table. |
 | `provider_model` | The model name sent upstream. Required. |
 | `input_usd_per_mtok`, `output_usd_per_mtok`, `cache_read_usd_per_mtok`, `cache_write_usd_per_mtok` | All four required, all positive. |
 | `forced_tool_choice` | Optional boolean, default `true`. `false` declares that the model refuses forced tool use, and modelgate answers a request whose `tool_choice` is `"required"`, a named function or custom tool, or an `allowed_tools` set in `required` mode with a 400 of its own. |
@@ -161,6 +166,35 @@ Since v0.9.0 the gateway books them at it; v0.8.0 and earlier booked
 them as plain input. A `chat_completions` row reports no cache writes. Each provider referenced by the table
 must have its credential file configured, and each gets its own circuit
 breaker.
+
+### OpenRouter
+
+OpenRouter resells one model through many hosts at different prices and
+data policies, so an `openrouter` row names its hosts and every request
+carries OpenRouter's `provider` object:
+
+- `only`: the row's hosts. Pick hosts that share the row's prices. A bare
+  slug also matches that host's variants and service tiers.
+- `zdr: true` and `data_collection: "deny"`: zero-retention endpoints only.
+- `max_price`: the row's dearest input and output prices. A host that
+  raises its price stops being used, and with none left the request fails.
+
+A client's own `provider` object is ignored. Other differences from an
+`openai` `chat_completions` row:
+
+- The output cap is sent as `max_tokens` alone, the larger of the client's
+  two caps, because hosts may ignore `max_completion_tokens`.
+- A request is booked at the table's price or at the `usage.cost`
+  OpenRouter reports, whichever is higher.
+- OpenRouter can report a failure inside a 200. It is answered, counted and
+  logged as the failure it is, and any usage it reports is booked. It is
+  retried only when nothing was streamed or charged.
+- Reasoning is not forwarded. A cut stream is booked at its whole output
+  cap, since hidden reasoning may have been billed.
+- A flagged prompt or a refusal answers 400 and does not count toward the
+  circuit breaker. Missing credit or a spent key limit is a
+  `provider_auth_error`.
+- A host may ignore `stop`, `seed` or the penalties, and nothing reports it.
 
 A current table, at the providers' published prices:
 
