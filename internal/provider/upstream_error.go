@@ -30,6 +30,50 @@ type upstreamError struct {
 	Code      string
 	Message   string
 	RequestID string
+	// The rest is OpenRouter's error.metadata; other providers send none.
+	// Flagged is a prompt its moderation or a guardrail refused, which it
+	// reports without an ErrorType.
+	ErrorType   string
+	LimitSource string
+	Flagged     bool
+}
+
+// upstreamErrorBody is the wire form of the error object. Code is a string
+// from OpenAI and the numeric status from OpenRouter.
+type upstreamErrorBody struct {
+	Type     string          `json:"type"`
+	Code     json.RawMessage `json:"code"`
+	Message  string          `json:"message"`
+	Metadata struct {
+		ErrorType    string          `json:"error_type"`
+		LimitSource  string          `json:"limit_source"`
+		Reasons      json.RawMessage `json:"reasons"`
+		FlaggedInput json.RawMessage `json:"flagged_input"`
+		Patterns     json.RawMessage `json:"patterns"`
+	} `json:"metadata"`
+}
+
+func (b upstreamErrorBody) sanitized() upstreamError {
+	var code string
+	_ = json.Unmarshal(b.Code, &code)
+	return upstreamError{
+		Type:        sanitize(b.Type),
+		Code:        sanitize(code),
+		Message:     sanitize(b.Message),
+		ErrorType:   sanitize(b.Metadata.ErrorType),
+		LimitSource: sanitize(b.Metadata.LimitSource),
+		Flagged:     b.Metadata.Reasons != nil || b.Metadata.FlaggedInput != nil || b.Metadata.Patterns != nil,
+	}
+}
+
+// status is the numeric code of an error carried inside a 200, or 502 when
+// it names no failing status.
+func (b upstreamErrorBody) status() int {
+	var status int
+	if json.Unmarshal(b.Code, &status) != nil || status < http.StatusBadRequest || status > 599 {
+		return http.StatusBadGateway
+	}
+	return status
 }
 
 func readUpstreamError(body io.Reader) upstreamError {
@@ -38,22 +82,13 @@ func readUpstreamError(body io.Reader) upstreamError {
 		return upstreamError{}
 	}
 	var parsed struct {
-		Error struct {
-			Type    string          `json:"type"`
-			Code    json.RawMessage `json:"code"`
-			Message string          `json:"message"`
-		} `json:"error"`
-		RequestID string `json:"request_id"`
+		Error     upstreamErrorBody `json:"error"`
+		RequestID string            `json:"request_id"`
 	}
-	if json.Unmarshal(raw, &parsed) == nil && parsed.Error.Message != "" {
-		var code string
-		_ = json.Unmarshal(parsed.Error.Code, &code)
-		return upstreamError{
-			Type:      sanitize(parsed.Error.Type),
-			Code:      sanitize(code),
-			Message:   sanitize(parsed.Error.Message),
-			RequestID: sanitize(parsed.RequestID),
-		}
+	if json.Unmarshal(raw, &parsed) == nil && (parsed.Error.Message != "" || parsed.Error.Metadata.ErrorType != "") {
+		upstream := parsed.Error.sanitized()
+		upstream.RequestID = sanitize(parsed.RequestID)
+		return upstream
 	}
 	return upstreamError{Message: sanitize(strings.TrimSpace(string(raw)))}
 }

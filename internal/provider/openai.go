@@ -27,6 +27,8 @@ type OpenAIClient struct {
 	http        *http.Client
 	sleep       func(time.Duration)
 	idleTimeout time.Duration
+	// reject logs a non-200 answer and turns it into the error to return.
+	reject func(path string, status int, upstream upstreamError) error
 }
 
 func NewOpenAIClient(baseURL, apiKey string, httpClient *http.Client) *OpenAIClient {
@@ -39,6 +41,7 @@ func NewOpenAIClient(baseURL, apiKey string, httpClient *http.Client) *OpenAICli
 		http:        httpClient,
 		sleep:       time.Sleep,
 		idleTimeout: DefaultStreamIdleTimeout,
+		reject:      rejectOpenAI,
 	}
 }
 
@@ -99,7 +102,7 @@ func (c *OpenAIClient) ChatStream(ctx context.Context, req oai.ChatRequest, each
 		return fmt.Errorf("%w: encode request", ErrUnavailable)
 	}
 	return c.stream(func() (bool, int, error) {
-		return c.chatStreamOnce(ctx, body, each)
+		return c.chatStreamOnce(ctx, body, decodeChatChunk, each)
 	})
 }
 
@@ -132,7 +135,21 @@ func (c *OpenAIClient) stream(once func() (bool, int, error)) error {
 	return lastErr
 }
 
-func (c *OpenAIClient) chatStreamOnce(ctx context.Context, body []byte, each func(oai.ChatChunk) error) (delivered bool, status int, err error) {
+var errMalformedChunk = fmt.Errorf("%w: malformed stream chunk", ErrUnavailable)
+
+// chunkDecoder reads one stream payload. A payload that reports a failure
+// returns its status and error, beside a chunk carrying any usage it reports.
+type chunkDecoder func(payload []byte) (oai.ChatChunk, int, error)
+
+func decodeChatChunk(payload []byte) (oai.ChatChunk, int, error) {
+	var chunk oai.ChatChunk
+	if json.Unmarshal(payload, &chunk) != nil {
+		return oai.ChatChunk{}, http.StatusOK, errMalformedChunk
+	}
+	return chunk, http.StatusOK, nil
+}
+
+func (c *OpenAIClient) chatStreamOnce(ctx context.Context, body []byte, decode chunkDecoder, each func(oai.ChatChunk) error) (delivered bool, status int, err error) {
 	ctx, guard := guardIdle(ctx, c.idleTimeout)
 	defer guard.stop()
 	res, status, err := c.do(ctx, chatCompletionsPath, body)
@@ -150,9 +167,13 @@ func (c *OpenAIClient) chatStreamOnce(ctx context.Context, body []byte, each fun
 		if payload == "[DONE]" {
 			return delivered, status, nil
 		}
-		var chunk oai.ChatChunk
-		if unmarshalErr := json.Unmarshal([]byte(payload), &chunk); unmarshalErr != nil {
-			return delivered, status, fmt.Errorf("%w: malformed stream chunk", ErrUnavailable)
+		chunk, chunkStatus, chunkErr := decode([]byte(payload))
+		if chunkErr != nil {
+			if chunk.Usage != nil {
+				delivered = true
+				_ = each(chunk)
+			}
+			return delivered, chunkStatus, chunkErr
 		}
 		delivered = true
 		if eachErr := each(chunk); eachErr != nil {
@@ -246,11 +267,15 @@ func (c *OpenAIClient) do(ctx context.Context, path string, body []byte) (*http.
 	if res.StatusCode != http.StatusOK {
 		upstream := readUpstreamError(res.Body)
 		res.Body.Close()
-		if upstream.Message != "" && logsUpstreamMessage(res.StatusCode) {
-			slog.Warn("openai upstream rejected the request", "path", path, "status", res.StatusCode,
-				"code", upstream.Code, "message", upstream.Message)
-		}
-		return nil, res.StatusCode, upstream.classify(res.StatusCode)
+		return nil, res.StatusCode, c.reject(path, res.StatusCode, upstream)
 	}
 	return res, res.StatusCode, nil
+}
+
+func rejectOpenAI(path string, status int, upstream upstreamError) error {
+	if upstream.Message != "" && logsUpstreamMessage(status) {
+		slog.Warn("openai upstream rejected the request", "path", path, "status", status,
+			"code", upstream.Code, "message", upstream.Message)
+	}
+	return upstream.classify(status)
 }

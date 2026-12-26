@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.10.0 — 2026-12-26
+
+OpenRouter as a third provider. Requests for `anthropic` and `openai` rows
+are sent, answered and booked as v0.9.2 did. The store schema is unchanged.
+
+### Added
+
+- Model-table `provider: "openrouter"`, with a required
+  `openrouter: {"only": [...]}` block that pins the hosts. Requests also
+  carry `zdr`, `data_collection: "deny"` and a `max_price` from the row.
+- `OPENROUTER_API_KEY_FILE`, `OPENROUTER_BASE_URL` and
+  `BUDGET_MONTHLY_USD_OPENROUTER`. The provider has its own circuit breaker.
+- `openrouter` rows are booked at the higher of the table's price and the
+  cost OpenRouter reports, and a failure inside a 200 is treated as one.
+
+### Changed
+
+- The admin UI is built with Bun 1.5.0, Vite 8 and vite-plugin-svelte 7.
+
+### Upgrade notes
+
+- v0.9.2 refuses a table with an `openrouter` row, so remove those rows
+  before rolling back.
+
 ## v0.9.2 — 2026-12-13
 
 No behaviour change is intended: v0.9.1 rebuilt on a patched toolchain

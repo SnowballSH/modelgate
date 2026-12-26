@@ -19,7 +19,7 @@ func (u Usage) HasTokens() bool {
 
 // Billable reports whether the usage carries anything a provider charges for.
 func (u Usage) Billable() bool {
-	return u.HasTokens() || u.WebSearchRequests > 0
+	return u.HasTokens() || u.WebSearchRequests > 0 || u.CostUSD > 0
 }
 
 func (u Usage) PromptTokens() int64 {

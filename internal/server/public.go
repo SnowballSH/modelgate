@@ -28,17 +28,23 @@ import (
 // Upstreams holds one client and one circuit breaker per configured
 // provider; a provider absent from the model table stays nil.
 type Upstreams struct {
-	Anthropic        *provider.Client
-	AnthropicBreaker *provider.Breaker
-	OpenAI           *provider.OpenAIClient
-	OpenAIBreaker    *provider.Breaker
+	Anthropic         *provider.Client
+	AnthropicBreaker  *provider.Breaker
+	OpenAI            *provider.OpenAIClient
+	OpenAIBreaker     *provider.Breaker
+	OpenRouter        *provider.OpenRouterClient
+	OpenRouterBreaker *provider.Breaker
 }
 
 func (u Upstreams) breakerFor(providerName string) *provider.Breaker {
-	if providerName == models.ProviderOpenAI {
+	switch providerName {
+	case models.ProviderOpenAI:
 		return u.OpenAIBreaker
+	case models.ProviderOpenRouter:
+		return u.OpenRouterBreaker
+	default:
+		return u.AnthropicBreaker
 	}
-	return u.AnthropicBreaker
 }
 
 type PublicHandler struct {
@@ -401,21 +407,30 @@ func (h *PublicHandler) callerGone(r *http.Request, observe func(string)) bool {
 	return true
 }
 
-// chatOpenAI serves a request already prepared for the Chat Completions
+// chatCompleter is an upstream that speaks Chat Completions itself.
+type chatCompleter interface {
+	Chat(ctx context.Context, req oai.ChatRequest) (oai.ChatResponse, error)
+	ChatStream(ctx context.Context, req oai.ChatRequest, each func(oai.ChatChunk) error) error
+}
+
+// chatPassthrough serves a request already prepared for the Chat Completions
 // passthrough; the usage capture and the error surface are its own.
-func (h *PublicHandler) chatOpenAI(ctx context.Context, call admittedCall, up oai.ChatRequest) {
+func (h *PublicHandler) chatPassthrough(ctx context.Context, call admittedCall, client chatCompleter, up oai.ChatRequest) {
 	w, r, req, adm := call.w, call.r, call.req, call.adm
 
 	if req.Stream {
-		h.streamOpenAI(ctx, call, up)
+		h.streamPassthrough(ctx, call, client, up)
 		return
 	}
 
 	var resp oai.ChatResponse
 	if !h.callUpstream(call.breaker, call.observe, writeProviderError(w), func() (err error) {
-		resp, err = h.up.OpenAI.Chat(ctx, up)
+		resp, err = client.Chat(ctx, up)
 		return err
 	}) {
+		if usage := storeUsageFromOAI(resp.Usage); usage.Billable() {
+			h.recordUsage(r.Context(), adm, req.Model, usage, false)
+		}
 		return
 	}
 
@@ -431,7 +446,7 @@ func (h *PublicHandler) chatOpenAI(ctx context.Context, call admittedCall, up oa
 	writeJSONStatus(w, http.StatusOK, resp)
 }
 
-func (h *PublicHandler) streamOpenAI(ctx context.Context, call admittedCall, up oai.ChatRequest) {
+func (h *PublicHandler) streamPassthrough(ctx context.Context, call admittedCall, client chatCompleter, up oai.ChatRequest) {
 	req := call.req
 	sw := newSSEWriter(call.w)
 	// Usage is always requested upstream so aborted streams can be billed;
@@ -442,7 +457,7 @@ func (h *PublicHandler) streamOpenAI(ctx context.Context, call admittedCall, up 
 	var usage oai.Usage
 	meter := call.meter(openAIOutputCap(up))
 	ok := h.callUpstream(call.breaker, call.observe, sw.fail, func() error {
-		return h.up.OpenAI.ChatStream(ctx, up, func(chunk oai.ChatChunk) error {
+		return client.ChatStream(ctx, up, func(chunk oai.ChatChunk) error {
 			meter.started = true
 			if chunk.Usage != nil {
 				usage = *chunk.Usage
@@ -499,6 +514,7 @@ func storeUsageFromOAI(u oai.Usage) store.Usage {
 		InputTokens:     u.PromptTokens - cached,
 		OutputTokens:    u.CompletionTokens,
 		CacheReadTokens: cached,
+		CostUSD:         u.CostUSD,
 	}
 }
 

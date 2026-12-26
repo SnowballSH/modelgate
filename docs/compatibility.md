@@ -1,13 +1,14 @@
 # Compatibility
 
 modelgate serves one public API, OpenAI Chat Completions
-(`POST /v1/chat/completions`, plus `GET /v1/models`), in front of three
+(`POST /v1/chat/completions`, plus `GET /v1/models`), in front of four
 upstream APIs. The model table chooses the upstream per model:
 
 | Upstream | Model table | What modelgate does |
 |---|---|---|
 | Anthropic Messages | `provider: anthropic` (the default) | Translates the request and the response, both ways, including streams. |
 | OpenAI Chat Completions | `provider: openai` | Passes the request through, substituting the model name and a default output cap, namespacing `prompt_cache_key` per gateway key, and removing `temperature` and `top_p` on a row that declares `sampling: false`. |
+| OpenRouter Chat Completions | `provider: openrouter` | As OpenAI Chat Completions, with the differences in the README's [OpenRouter](../README.md#openrouter) section: pinned hosts, `max_tokens` as the only cap, `function` tools only. |
 | OpenAI Responses | `provider: openai`, `upstream_api: responses` | Translates the request and the response, both ways, including streams. |
 
 This page is the per-field contract as of `v0.7.1`. It describes the code

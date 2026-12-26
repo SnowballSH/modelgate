@@ -150,6 +150,9 @@ type Usage struct {
 	TotalTokens             int64                    `json:"total_tokens"`
 	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+	// CostUSD is what the provider says it charged, zero when it does not say.
+	// It feeds booking only and is never on the public wire.
+	CostUSD float64 `json:"-"`
 }
 
 type PromptTokensDetails struct {

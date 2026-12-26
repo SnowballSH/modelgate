@@ -69,8 +69,9 @@ func New(cfg config.Config, static http.Handler) (*Server, error) {
 	}
 
 	providerCredentials := map[string]struct{ envName, path string }{
-		models.ProviderAnthropic: {"ANTHROPIC_API_KEY_FILE", cfg.AnthropicAPIKeyFile},
-		models.ProviderOpenAI:    {"OPENAI_API_KEY_FILE", cfg.OpenAIAPIKeyFile},
+		models.ProviderAnthropic:  {"ANTHROPIC_API_KEY_FILE", cfg.AnthropicAPIKeyFile},
+		models.ProviderOpenAI:     {"OPENAI_API_KEY_FILE", cfg.OpenAIAPIKeyFile},
+		models.ProviderOpenRouter: {"OPENROUTER_API_KEY_FILE", cfg.OpenRouterAPIKeyFile},
 	}
 	apiKeys := map[string]string{}
 	var keyFiles []string
@@ -130,6 +131,11 @@ func New(cfg config.Config, static http.Handler) (*Server, error) {
 		up.OpenAI = provider.NewOpenAIClient(cfg.OpenAIBaseURL, key, &http.Client{})
 		up.OpenAIBreaker = provider.NewBreaker(breakerThreshold, breakerCooldown, time.Now)
 		metrics.TrackBreaker(models.ProviderOpenAI, up.OpenAIBreaker)
+	}
+	if key, ok := apiKeys[models.ProviderOpenRouter]; ok {
+		up.OpenRouter = provider.NewOpenRouterClient(cfg.OpenRouterBaseURL, key, &http.Client{})
+		up.OpenRouterBreaker = provider.NewBreaker(breakerThreshold, breakerCooldown, time.Now)
+		metrics.TrackBreaker(models.ProviderOpenRouter, up.OpenRouterBreaker)
 	}
 	guards := NewGuards(st, acct, table, cfg.RateLimitPerKeyRPM, cfg.MaxConcurrentRequests, time.Now)
 	version := cfg.Version

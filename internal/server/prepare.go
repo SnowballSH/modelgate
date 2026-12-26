@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/SnowballSH/modelgate/internal/models"
 	"github.com/SnowballSH/modelgate/internal/oai"
+	"github.com/SnowballSH/modelgate/internal/provider"
 	"github.com/SnowballSH/modelgate/internal/translate"
 )
 
@@ -51,15 +53,46 @@ func (h *PublicHandler) prepare(req oai.ChatRequest, model models.Model, keyID s
 		if err != nil {
 			return preparedCall{}, err
 		}
+		if model.Provider == models.ProviderOpenRouter {
+			if err := refuseServerTools(req.Tools); err != nil {
+				return preparedCall{}, err
+			}
+		}
 		up := passthroughRequest(req, model, outputCap, cacheKey)
+		client := h.completerFor(model)
 		return preparedCall{
 			dropped: translate.PassthroughDropped(req, model.DropsSampling),
 			images:  translate.ImageLoad{Count: imageParts},
 			serve: func(ctx context.Context, call admittedCall, _ failFunc) {
-				h.chatOpenAI(ctx, call, up)
+				h.chatPassthrough(ctx, call, client, up)
 			},
 		}, nil
 	}
+}
+
+// refuseServerTools keeps out the tools OpenRouter runs and bills itself:
+// their cost is not reserved, the key's web-search switch does not govern them
+// and their backends are outside the row's zero-retention routing.
+func refuseServerTools(tools []oai.Tool) error {
+	for _, tool := range tools {
+		if tool.Type != "function" {
+			return fmt.Errorf("unsupported tool type: %q", tool.Type)
+		}
+	}
+	return nil
+}
+
+func (h *PublicHandler) completerFor(model models.Model) chatCompleter {
+	if model.Provider != models.ProviderOpenRouter {
+		return h.up.OpenAI
+	}
+	ceiling := model.WorstCasePricing()
+	return h.up.OpenRouter.Route(provider.OpenRouterRouting{
+		Only:           model.OpenRouterHosts,
+		ZDR:            true,
+		DataCollection: "deny",
+		MaxPrice:       provider.OpenRouterMaxPrice{Prompt: ceiling.InputUSDPerMTok, Completion: ceiling.OutputUSDPerMTok},
+	})
 }
 
 func (h *PublicHandler) prepareAnthropic(req oai.ChatRequest, opts translate.AnthropicOptions) (preparedCall, error) {
@@ -104,5 +137,18 @@ func passthroughRequest(req oai.ChatRequest, model models.Model, outputCap int, 
 	if model.DropsSampling {
 		up.Temperature, up.TopP = nil, nil
 	}
+	if model.Provider == models.ProviderOpenRouter {
+		up.MaxTokens, up.MaxCompletionTokens = singleOutputCap(up), nil
+	}
 	return up
+}
+
+// singleOutputCap is the larger of a request's two caps, for a provider whose
+// hosts honour only max_tokens: a cap a host ignored would bound neither the
+// answer nor its reservation.
+func singleOutputCap(req oai.ChatRequest) *int {
+	if req.MaxTokens == nil || (req.MaxCompletionTokens != nil && *req.MaxCompletionTokens > *req.MaxTokens) {
+		return req.MaxCompletionTokens
+	}
+	return req.MaxTokens
 }

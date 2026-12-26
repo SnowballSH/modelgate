@@ -30,9 +30,10 @@ type streamMeter struct {
 
 // mayHideOutput reports whether a call can bill output its stream never
 // shows: the Responses API streams no reasoning tokens, and a call given a
-// reasoning_effort may think before it answers.
+// reasoning_effort may think before it answers. An OpenRouter model may reason
+// unasked, and its reasoning is not forwarded.
 func mayHideOutput(m models.Model, effort string) bool {
-	return m.UpstreamAPI == models.UpstreamResponses || effort != ""
+	return m.UpstreamAPI == models.UpstreamResponses || m.Provider == models.ProviderOpenRouter || effort != ""
 }
 
 func (m *streamMeter) count(chunk oai.ChatChunk) {

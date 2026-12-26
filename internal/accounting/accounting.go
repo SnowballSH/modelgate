@@ -218,8 +218,10 @@ func (a *Accountant) Reserved() float64 {
 	return a.inFlight.amount
 }
 
+// Record books usage at the table's price, or at the cost the provider
+// reported in u.CostUSD when that is higher.
 func (a *Accountant) Record(ctx context.Context, now time.Time, keyID, model, provider string, u store.Usage, p models.Pricing) error {
-	u.CostUSD = Cost(u, p)
+	u.CostUSD = max(u.CostUSD, Cost(u, p))
 	if u.Requests == 0 {
 		u.Requests = 1
 	}
