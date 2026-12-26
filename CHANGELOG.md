@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.10.0 — unreleased
+## v0.10.0 — 2026-12-26
 
 OpenRouter as a third provider. Requests for `anthropic` and `openai` rows
 are sent, answered and booked as v0.9.2 did. The store schema is unchanged.
@@ -14,6 +14,10 @@ are sent, answered and booked as v0.9.2 did. The store schema is unchanged.
   `BUDGET_MONTHLY_USD_OPENROUTER`. The provider has its own circuit breaker.
 - `openrouter` rows are booked at the higher of the table's price and the
   cost OpenRouter reports, and a failure inside a 200 is treated as one.
+
+### Changed
+
+- The admin UI is built with Bun 1.5.0, Vite 8 and vite-plugin-svelte 7.
 
 ### Upgrade notes
 
